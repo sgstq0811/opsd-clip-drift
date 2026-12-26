@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+OPSD/
+data_cache/
+out/
+results/
+wandb/

@@ -1,0 +1,760 @@
+--- a/eval/evaluate_math.py
++++ b/eval/evaluate_math.py
+@@ -1,6 +1,7 @@
+ import torch
+ import argparse
+ import json
++import os
+ import re
+ from pathlib import Path
+ from datasets import load_dataset
+@@ -234,6 +235,9 @@
+     elif dataset_name.lower() == "aime24":
+         dataset = load_dataset("HuggingFaceH4/aime_2024", split="train")
+         print(f"Loaded HuggingFaceH4/aime_2024 dataset with {len(dataset)} problems")
++    elif dataset_name.lower() in ("aime22","aime23"):
++        dataset = load_dataset("parquet", data_files=os.path.join(os.environ.get("OPSD_DATA", "data"), "aime_20"+dataset_name.lower()[-2:]+".parquet"), split="train")
++        print(f"Loaded AI-MO/aimo-validation-aime {dataset_name} with {len(dataset)} problems")
+     elif dataset_name.lower() == "aime25":
+         dataset = load_dataset("yentinglin/aime_2025", split="train", trust_remote_code=True)
+         print(f"Loaded yentinglin/aime_2025 dataset with {len(dataset)} problems")
+@@ -307,7 +311,7 @@
+             problem = example["prompt"]
+             gt_answer = example["answer"]
+             question_id = example.get("question_id", None)
+-        elif dataset_name.lower() == "aime24":
++        elif dataset_name.lower() in ("aime24","aime22","aime23"):
+             problem = example["problem"]
+             gt_answer = example["answer"]
+             question_id = example.get("id", None)
+@@ -565,7 +569,7 @@
+         "--dataset",
+         type=str,
+         default="math500",
+-        choices=["math500", "amo-bench", "aime24", "aime25", "hmmt25", "minerva", "amc23"],
++        choices=["math500", "amo-bench", "aime24", "aime22", "aime23", "aime25", "hmmt25", "minerva", "amc23"],
+         help="Dataset to use for evaluation (default: math500)",
+     )
+     parser.add_argument(
+--- a/opsd_train.py
++++ b/opsd_train.py
+@@ -68,6 +68,25 @@
+             "Set to 0 (default) to use the full vocabulary."
+         },
+     )
++    branch_m: int = field(default=0, metadata={"help": "teacher-preferred branch nodes per sequence (0=off)"})
++    branch_select: str = field(default="alt", metadata={"help": "alt (teacher-disagreement) or random"})
++    branch_token: str = field(default="top", metadata={"help": "top or sample (from teacher)"})
++    branch_weight: float = field(default=1.0, metadata={"help": "weight of the branch loss"})
++    ema_beta: float = field(default=0.0, metadata={"help": "EMA-OPSD: rollouts from an EMA copy of the LoRA weights with this decay (0 = off)"})
++    m2_tau: float = field(default=0.0, metadata={"help": "M2 plateau-triggered annealing threshold (0 = off)"})
++    tpc_prob: float = field(default=0.0, metadata={"help": "TPC: fraction of samples with a teacher prefix (0 = off)"})
++    tpc_prefix_len: int = field(default=1024, metadata={"help": "TPC prefix tokens"})
++    tpc_src: str = field(default="teacher", metadata={"help": "TPC prefix author: teacher (RSD) or student (SPC ablation)"})
++    tpc_gpu_util: float = field(default=0.10, metadata={"help": "GPU memory fraction of the teacher vLLM engine"})
++    nb_R: float = field(default=0.0, metadata={"help": "B-OPSD: global Frobenius bound on all LoRA B matrices (0 = off)"})
++    nb_c: float = field(default=0.0, metadata={"help": "norm budget: ||dW||_F <= nb_c * ||W0||_F per LoRA layer (0 = off)"})
++    teacher_sharpen: float = field(default=1.0, metadata={"help": "multiply teacher logits by this factor (1/tau); >1 sharpens the teacher target"})
++    tail_window_prob: float = field(default=0.0, metadata={"help": "prob of training on a mid-trace window instead of the first window"})
++    tail_window: int = field(default=1024, metadata={"help": "loss window length in tokens"})
++    tail_mode: str = field(default="tail", metadata={"help": "tail: mixture of head and mid-trace windows; head: first window only"})
++    kl_anchor_weight: float = field(default=0.0, metadata={"help": "weight of KL(student||base) penalty on student contexts"})
++    wait_anchor_weight: float = field(default=0.0, metadata={"help": "weight of Wait-family probability anchor to base"})
++    jsd_clip_mode: str = field(default="vocab", metadata={"help": "vocab (official) or token"})
+     jsd_token_clip: float = field(
+         default=0.05,
+         metadata={
+@@ -263,7 +282,7 @@
+     # Add presence_penalty to training_args so it can be accessed in the trainer
+     training_args.presence_penalty = script_args.presence_penalty
+ 
+-    dataset = load_dataset("siyanzhao/Openthoughts_math_30k_opsd")
++    dataset = load_dataset("parquet", data_files={"train": sorted(__import__("glob").glob(os.path.join(os.environ.get("OPSD_DATA", "data"), "train_clean", "*.parquet")))})
+     train_dataset = dataset["train"]
+ 
+     trainer = OPSDTrainer(
+@@ -278,6 +297,25 @@
+         reason_first=script_args.reason_first,
+         top_k_loss=script_args.top_k_loss if script_args.top_k_loss > 0 else None,
+         jsd_token_clip=script_args.jsd_token_clip if script_args.jsd_token_clip > 0 else None,
++        jsd_clip_mode=script_args.jsd_clip_mode,
++        kl_anchor_weight=script_args.kl_anchor_weight,
++        teacher_sharpen=script_args.teacher_sharpen,
++        nb_c=script_args.nb_c,
++        nb_R=script_args.nb_R,
++        ema_beta=script_args.ema_beta,
++        m2_tau=script_args.m2_tau,
++        tpc_prob=script_args.tpc_prob,
++        tpc_prefix_len=script_args.tpc_prefix_len,
++        tpc_gpu_util=script_args.tpc_gpu_util,
++        tpc_src=script_args.tpc_src,
++        tail_window_prob=script_args.tail_window_prob,
++        tail_window=script_args.tail_window,
++        tail_mode=script_args.tail_mode,
++        wait_anchor_weight=script_args.wait_anchor_weight,
++        branch_m=script_args.branch_m,
++        branch_weight=script_args.branch_weight,
++        branch_select=script_args.branch_select,
++        branch_token=script_args.branch_token,
+         use_ema_teacher=script_args.use_ema_teacher,
+         ema_decay=script_args.ema_decay,
+         student_thinking=script_args.student_thinking,
+--- a/opsd_trainer.py
++++ b/opsd_trainer.py
+@@ -1,3 +1,4 @@
++import shutil
+ # Copyright 2020-2025 The HuggingFace Team. All rights reserved.
+ #
+ # Licensed under the Apache License, Version 2.0 (the "License");
+@@ -81,6 +82,187 @@
+     from rich.text import Text
+ 
+ 
++
++class NormBudgetCallback(TrainerCallback):
++    """After every optimizer step, scale each LoRA B so that ||scaling * B A||_F <= c * ||W0||_F.
++    Reads and writes the fp32 master weights through DeepSpeed's safe_get/safe_set_full_fp32_param, so the
++    projection survives the optimizer's copy of the parameters back into the bf16 weights."""
++
++    def __init__(self, c, log_every=10):
++        self.c = c
++        self.log_every = log_every
++        self.layers = None
++
++    def _collect(self, model):
++        out = []
++        for name, mod in model.named_modules():
++            if hasattr(mod, "lora_A") and hasattr(mod, "base_layer") and "default" in mod.lora_A:
++                w0 = mod.base_layer.weight.detach().float().norm().item()
++                out.append((name, mod.lora_A["default"].weight, mod.lora_B["default"].weight, mod.scaling["default"], w0))
++        return out
++
++    def on_step_end(self, args, state, control, model=None, **kwargs):
++        from deepspeed.utils import safe_get_full_fp32_param, safe_set_full_fp32_param
++        if self.layers is None:
++            self.layers = self._collect(model)
++        n_scaled, ratios = 0, []
++        for name, A, B, sc, w0 in self.layers:
++            a = safe_get_full_fp32_param(A)
++            b = safe_get_full_fp32_param(B)
++            if a is None or b is None:
++                continue
++            a, b = a.float(), b.float()
++            nrm = (sc * sc * ((b.T @ b) * (a @ a.T)).sum()).clamp_min(0).sqrt().item()
++            budget = self.c * w0
++            ratios.append(nrm / w0)
++            if nrm > budget:
++                safe_set_full_fp32_param(B, (b * (budget / nrm)).to(B.dtype))
++                n_scaled += 1
++        if ratios and (state.global_step <= 3 or state.global_step % self.log_every == 0):
++            print(f"[nb] step {state.global_step} layers {len(ratios)} scaled {n_scaled} mean ||dW||/||W0|| {sum(ratios)/len(ratios):.5f} max {max(ratios):.5f}", flush=True)
++        return control
++
++class GlobalNormCallback(TrainerCallback):
++    """B-OPSD: after every optimizer step, if n = sqrt(sum_m ||B_m||_F^2) > R, multiply every LoRA B by R/n.
++    A and the AdamW state are left alone. fp32 master weights and the module weights are both written."""
++
++    def __init__(self, R):
++        self.R = R
++        self.Bs = None
++        self.first = None
++
++    def on_step_end(self, args, state, control, model=None, **kwargs):
++        from deepspeed.utils import safe_get_full_fp32_param, safe_set_full_fp32_param
++        if self.Bs is None:
++            self.Bs = [p for n, p in model.named_parameters() if "lora_B" in n]
++        full = [safe_get_full_fp32_param(p) for p in self.Bs]
++        assert all(x is not None for x in full), "fp32 master weight missing for some lora_B"
++        n = sum(x.double().pow(2).sum().item() for x in full) ** 0.5
++        if n > self.R:
++            if self.first is None:
++                self.first = state.global_step
++            for p, x in zip(self.Bs, full):
++                y = (x.float() * (self.R / n)).to(x.dtype)
++                safe_set_full_fp32_param(p, y)
++                p.data.copy_(y.to(device=p.device, dtype=p.dtype).reshape(p.shape))
++        after = sum(safe_get_full_fp32_param(p).double().pow(2).sum().item() for p in self.Bs) ** 0.5
++        mod = sum(p.detach().double().pow(2).sum().item() for p in self.Bs) ** 0.5
++        if state.is_world_process_zero:
++            print(f"[gn] step {state.global_step} layers {len(self.Bs)} n_before {n:.5f} n_after {after:.5f} module {mod:.5f} first_bind {self.first}", flush=True)
++        return control
++
++
++class PlateauAnnealCallback(TrainerCallback):
++    """M2 (pre-registered): m(t)=mean loss over steps t-19..t. At the first t>=40 with (m(t-20)-m(t))/|m(t)| < tau,
++    set t*=t, decay lr linearly from its current value to 0 over the next `decay` steps and stop at t*+decay."""
++
++    def __init__(self, tau, win=20, decay=50, t_min=40):
++        self.tau, self.win, self.decay, self.t_min = tau, win, decay, t_min
++        self.losses = {}
++        self.tstar = None
++        self.fire = None
++        self.lr0 = None
++
++    def on_log(self, args, state, control, logs=None, **kwargs):
++        if logs and "loss" in logs:
++            t = state.global_step
++            self.losses[t] = float(logs["loss"])
++            if self.tstar is None and self.fire is None and state.is_world_process_zero and t >= self.t_min and all((t - i) in self.losses for i in range(2 * self.win)):
++                m = lambda a: sum(self.losses[a - i] for i in range(self.win)) / self.win
++                mt, mp = m(t), m(t - self.win)
++                rel = (mp - mt) / abs(mt)
++                print(f"[m2] step {t} m(t) {mt:.5f} m(t-20) {mp:.5f} rel_drop {rel:.4f} tau {self.tau}", flush=True)
++                if rel < self.tau:
++                    self.fire = t
++        return control
++
++    def _set_lr(self, model, trainer_opt, lr):
++        groups = []
++        if trainer_opt is not None:
++            groups += list(getattr(trainer_opt, "param_groups", []))
++        eng = getattr(model, "optimizer", None)
++        if eng is not None:
++            groups += list(getattr(eng, "param_groups", []))
++        for g in groups:
++            g["lr"] = lr
++
++    def on_step_end(self, args, state, control, model=None, optimizer=None, **kwargs):
++        import torch, torch.distributed as dist
++        t = state.global_step
++        flag = torch.zeros(2, dtype=torch.float64, device="cuda")
++        if self.tstar is None and self.fire is not None:
++            flag[0] = 1.0
++            flag[1] = self.fire
++        if dist.is_available() and dist.is_initialized():
++            dist.broadcast(flag, src=0)
++        if self.tstar is None and flag[0].item() == 1.0:
++            self.tstar = int(flag[1].item())
++            g = None
++            for gg in (getattr(optimizer, "param_groups", []) or []):
++                g = gg
++                break
++            self.lr0 = float(g["lr"]) if g is not None else float(args.learning_rate)
++            if state.is_world_process_zero:
++                print(f"[m2] TRIGGER t*={self.tstar} lr0={self.lr0}", flush=True)
++        if self.tstar is not None:
++            j = t + 1 - self.tstar - 1
++            lr = self.lr0 * max(0.0, 1.0 - max(j, 0) / self.decay)
++            self._set_lr(model, optimizer, lr)
++            if state.is_world_process_zero:
++                print(f"[m2] step {t} next_lr {lr:.4e}", flush=True)
++            if t >= self.tstar + self.decay:
++                control.should_training_stop = True
++        return control
++
++
++class EMARolloutCallback(TrainerCallback):
++    """EMA-OPSD (anchored rollouts): keep an EMA copy of all LoRA A/B (init = initial LoRA); rollouts use the EMA weights,
++    loss/gradients/optimizer use the normal student weights. Update after every optimizer step: ema = beta*ema + (1-beta)*p."""
++
++    def __init__(self, trainer, beta):
++        self.trainer = trainer
++        self.beta = beta
++
++    def on_train_begin(self, args, state, control, model=None, **kwargs):
++        items = [(n, p) for n, p in model.named_parameters() if "lora_" in n]
++        assert len(items) > 0
++        self.trainer.ema_names = [n for n, _ in items]
++        self.trainer.ema_params = [p for _, p in items]
++        self.trainer.ema = [p.detach().float().clone() for _, p in items]
++        print(f"[ema] init beta {self.beta} tensors {len(items)}", flush=True)
++
++    def on_step_end(self, args, state, control, **kwargs):
++        b = self.beta
++        for e, p in zip(self.trainer.ema, self.trainer.ema_params):
++            e.mul_(b).add_(p.detach().float(), alpha=1.0 - b)
++        if state.is_world_process_zero and (state.global_step <= 3 or state.global_step % 50 == 0):
++            dist = sum((e - p.detach().float()).pow(2).sum().item() for e, p in zip(self.trainer.ema, self.trainer.ema_params)) ** 0.5
++            print(f"[ema] step {state.global_step} ||ema-student|| {dist:.5f}", flush=True)
++        return control
++
++    def on_save(self, args, state, control, **kwargs):
++        if not state.is_world_process_zero:
++            return control
++        import os
++        from safetensors.torch import load_file, save_file
++        ck = os.path.join(args.output_dir, f"checkpoint-{state.global_step}")
++        out = ck + "ema"
++        if os.path.exists(out):
++            shutil.rmtree(out)
++        shutil.copytree(ck, out, ignore=shutil.ignore_patterns("global_step*", "rng_state*", "optimizer*", "scheduler*", "latest", "zero_to_fp32.py", "trainer_state.json"))
++        sd = load_file(os.path.join(out, "adapter_model.safetensors"))
++        ema = {}
++        for n, e in zip(self.trainer.ema_names, self.trainer.ema):
++            n = n.replace("module.", "", 1) if n.startswith("module.") else n
++            ema[n.replace(".default", "")] = e
++        miss = [k for k in sd if k not in ema]
++        assert not miss, f"unmatched adapter keys {miss[:3]}"
++        sd = {k: ema[k].to(device="cpu", dtype=v.dtype).reshape(v.shape).contiguous() for k, v in sd.items()}
++        save_file(sd, os.path.join(out, "adapter_model.safetensors"), metadata={"format": "pt"})
++        print(f"[ema] saved {out}", flush=True)
++        return control
++
++
+ class EMAUpdateCallback(TrainerCallback):
+     """Update EMA teacher weights after each optimizer step."""
+ 
+@@ -140,6 +322,25 @@
+         reason_first: bool = False,
+         top_k_loss: int | None = None,
+         jsd_token_clip: float | None = None,
++        jsd_clip_mode: str = "vocab",
++        kl_anchor_weight: float = 0.0,
++        teacher_sharpen: float = 1.0,
++        nb_c: float = 0.0,
++        nb_R: float = 0.0,
++        ema_beta: float = 0.0,
++        m2_tau: float = 0.0,
++        tpc_prob: float = 0.0,
++        tpc_prefix_len: int = 1024,
++        tpc_gpu_util: float = 0.10,
++        tpc_src: str = "teacher",
++        tail_window_prob: float = 0.0,
++        tail_window: int = 1024,
++        tail_mode: str = "tail",
++        wait_anchor_weight: float = 0.0,
++        branch_m: int = 0,
++        branch_weight: float = 1.0,
++        branch_select: str = "alt",
++        branch_token: str = "top",
+         use_ema_teacher: bool = False,
+         ema_decay: float = 0.999,
+         student_thinking: bool = False,
+@@ -188,6 +389,35 @@
+         self.reason_first = reason_first
+         self.top_k_loss = top_k_loss
+         self.jsd_token_clip = jsd_token_clip
++        self.jsd_clip_mode = jsd_clip_mode
++        self.kl_anchor_weight = kl_anchor_weight
++        self.teacher_sharpen = teacher_sharpen
++        self.nb_c = nb_c
++        if nb_c > 0:
++            self.add_callback(NormBudgetCallback(nb_c))
++        if nb_R > 0:
++            self.add_callback(GlobalNormCallback(nb_R))
++        if m2_tau > 0:
++            self.add_callback(PlateauAnnealCallback(m2_tau))
++        self.ema = None
++        self.ema_beta = ema_beta
++        if ema_beta > 0:
++            self.callback_handler.callbacks.insert(0, EMARolloutCallback(self, ema_beta))
++        self.tail_window_prob = tail_window_prob
++        self.tpc_prob = tpc_prob
++        self.tpc_prefix_len = tpc_prefix_len
++        self.tpc_gpu_util = tpc_gpu_util
++        self.tpc_src = tpc_src
++        self.vllm_teacher_engine = None
++        self._tpc_cum = defaultdict(float)
++        self.tail_window = tail_window
++        self.tail_mode = tail_mode
++        self.wait_anchor_weight = wait_anchor_weight
++        self._wait_ids = None
++        self.branch_m = branch_m
++        self.branch_weight = branch_weight
++        self.branch_select = branch_select
++        self.branch_token = branch_token
+         self.use_ema_teacher = use_ema_teacher
+         self.ema_decay = ema_decay
+         self._ema_params = None  # lazily initialized on first optimizer step
+@@ -353,6 +583,20 @@
+                 if self.vllm_enable_sleep_mode:
+                     self.vllm_engine.sleep(level=2)
+ 
++                if self.tpc_prob > 0 and self.tpc_src == "teacher":
++                    # TPC: second vLLM engine that always holds the frozen BASE weights (teacher prefixes)
++                    self.vllm_teacher_engine = LLM(
++                        model=student_model_name_or_path,
++                        revision=self.model_revision,
++                        tensor_parallel_size=1,
++                        gpu_memory_utilization=self.tpc_gpu_util,
++                        max_num_seqs=16,
++                        max_model_len=args.max_length,
++                        distributed_executor_backend="external_launcher",
++                        seed=self.accelerator.process_index + 1000,
++                        enable_sleep_mode=False,
++                    )
++
+                 # When using vLLM, the main process is responsible for loading the model weights. This can cause process
+                 # desynchronization and seems to lead to DeepSpeed hanging during initialization. To prevent this, we
+                 # synchronize all processes after vLLM has been fully initialized.
+@@ -389,6 +633,7 @@
+         logits_are_probs=False,
+         top_k=None,
+         token_clip=None,
++        clip_mode="vocab",
+     ):
+         """
+         Compute the generalized Jensen-Shannon Divergence loss for knowledge distillation using F.kl_div. See Eq. (1)
+@@ -460,7 +705,17 @@
+             jsd = beta * kl_teacher + (1 - beta) * kl_student
+ 
+         # Per-token clipping: cap each token's divergence value
+-        if token_clip is not None:
++        if clip_mode == "token":
++            jsd = jsd.sum(-1)  # true per-token divergence (sum over vocab), then clip
++        if token_clip is not None and clip_mode == "vocab_sp":
++            # sign-preserving bound: same forward value as clamp(max=tc); over-limit entries get gradient scaled by tc/jsd (kept, not zeroed)
++            _sc = torch.where(jsd > token_clip, token_clip / jsd.clamp(min=token_clip), torch.ones_like(jsd)).detach()
++            if os.environ.get("SP_DEBUG") and labels is not None:
++                _m = labels != -100
++                _f = (_sc < 1).any(-1)[_m].float().mean().item()
++                print(f"SP_STAT frac_pos_scaled={_f:.4f} frac_entries_scaled={(_sc[_m] < 1).float().mean().item():.2e}", flush=True)
++            jsd = jsd * _sc
++        elif token_clip is not None:
+             jsd = jsd.clamp(max=token_clip)
+ 
+         # Masking
+@@ -623,7 +878,178 @@
+                     if name in saved:
+                         param.data = saved[name]
+ 
++    @staticmethod
++    def _tree_forward(model, ids, am, P, g_idx, br_tok):
++        """One forward over [sequence | branch nodes] with a tree attention mask.
++        Node k of row b replaces the generated token at generation index g_idx[b,k]: it sees the prefix
++        up to the position that predicted that token, plus itself. Returns logits [B, L+m, V]."""
++        B, L = ids.shape
++        m = g_idx.shape[1]
++        dev = ids.device
++        new_ids = torch.cat([ids, br_tok], dim=1)
++        keyv = am.bool()
++        allowed = torch.zeros(B, L + m, L + m, dtype=torch.bool, device=dev)
++        ar = torch.arange(L, device=dev)
++        allowed[:, :L, :L] = (ar[None, :, None] >= ar[None, None, :]) & keyv[:, None, :]
++        allowed[:, ar, ar] = True
++        lim = P - 1 + g_idx  # [B, m]
++        node_keys = (ar[None, None, :] <= lim[:, :, None]) & keyv[:, None, :]  # [B, m, L]
++        allowed[:, L:, :L] = node_keys
++        nidx = torch.arange(m, device=dev)
++        allowed[:, L + nidx, L + nidx] = True
++        pos = torch.cat([ar[None, :].expand(B, L), P + g_idx], dim=1)
++        return model(input_ids=new_ids, attention_mask=allowed[:, None], position_ids=pos).logits
++
++    def _compute_loss_branch(self, model, inputs):
++        S = inputs["student_prompt_length"]
++        T = inputs["teacher_prompt_length"]
++        sampled = inputs["student_input_ids"][:, S:]
++        labels = inputs["labels"][:, S:]
++        B, G = sampled.shape
++        m = self.branch_m
++        valid = labels != -100
++        cand = valid.clone()
++        cand[:, :-1] &= valid[:, 1:]
++        cand[:, -1] = False
++        if self.fixed_teacher and is_peft_model(model):
++            adapter_context = self.accelerator.unwrap_model(model).disable_adapter()
++        else:
++            adapter_context = nullcontext()
++
++        slog = None
++        if self.branch_select == "student":
++            with torch.no_grad():
++                slog = model(
++                    input_ids=inputs["student_input_ids"], attention_mask=inputs["student_attention_mask"]
++                ).logits[:, S - 1 : -1, :]
++
++        with torch.no_grad(), adapter_context:
++            tlog = model(
++                input_ids=inputs["teacher_input_ids"], attention_mask=inputs["teacher_attention_mask"]
++            ).logits[:, T - 1 : -1, :]
++            g_idx = torch.zeros(B, m, dtype=torch.long, device=sampled.device)
++            br_tok = torch.zeros(B, m, dtype=torch.long, device=sampled.device)
++            br_w = torch.zeros(B, m, device=sampled.device)
++            for b in range(B):
++                lp = F.log_softmax(tlog[b].float() / self.temperature, dim=-1)
++                lp.scatter_(-1, sampled[b].unsqueeze(-1), float("-inf"))
++                if self.branch_token == "sample":
++                    tok = torch.multinomial(lp.exp(), 1).squeeze(-1)
++                    best = lp.gather(-1, tok.unsqueeze(-1)).squeeze(-1)
++                else:
++                    best, tok = lp.max(dim=-1)
++                if self.branch_select == "random":
++                    score = torch.rand(G, device=lp.device).masked_fill(~cand[b], -1.0)
++                    wfull = best.exp()
++                else:
++                    score = best.exp().masked_fill(~cand[b], -1.0)
++                    wfull = None
++                if self.branch_select == "student":
++                    # LGR-style choice: positions by student entropy, alternative = student's best non-sampled token
++                    sl = F.log_softmax(slog[b].float() / self.temperature, dim=-1)
++                    ent = -(sl.exp() * sl).sum(-1)
++                    sl.scatter_(-1, sampled[b].unsqueeze(-1), float("-inf"))
++                    sbest, tok = sl.max(dim=-1)
++                    score = ent.masked_fill(~cand[b], -1.0) + 1e-6
++                    score = score.masked_fill(~cand[b], -1.0)
++                    wfull = sbest.exp()
++                    del sl
++                k = min(m, G)
++                sc, gi = score.topk(k)
++                g_idx[b, :k] = gi
++                br_tok[b, :k] = tok[gi]
++                br_w[b, :k] = sc.clamp(min=0) if wfull is None else wfull[gi] * (sc > 0)
++                del lp
++            node_ok = br_w > 0
++            t_node = self._tree_forward(
++                model, inputs["teacher_input_ids"], inputs["teacher_attention_mask"], T, g_idx, br_tok
++            )[:, inputs["teacher_input_ids"].shape[1] :, :]
++            teacher_main = tlog
++            del slog
++
++        s_all = self._tree_forward(
++            model, inputs["student_input_ids"], inputs["student_attention_mask"], S, g_idx, br_tok
++        )
++        L = inputs["student_input_ids"].shape[1]
++        s_main = s_all[:, S - 1 : L - 1, :]
++        s_node = s_all[:, L:, :]
++
++        main_loss = self.generalized_jsd_loss(
++            student_logits=s_main,
++            teacher_logits=teacher_main,
++            labels=labels,
++            beta=self.beta,
++            temperature=self.temperature,
++            top_k=self.top_k_loss,
++            token_clip=self.jsd_token_clip,
++            clip_mode=self.jsd_clip_mode,
++        )
++        node_l = self.generalized_jsd_loss(
++            student_logits=s_node,
++            teacher_logits=t_node,
++            labels=None,
++            beta=self.beta,
++            temperature=self.temperature,
++            top_k=self.top_k_loss,
++            token_clip=self.jsd_token_clip,
++            clip_mode=self.jsd_clip_mode,
++            reduction="none",
++        )
++        if node_l.dim() == 3:
++            node_l = node_l.sum(-1)
++        branch_loss = (node_l * br_w).sum() / node_ok.sum().clamp(min=1)
++        if self.accelerator.is_main_process and random.random() < 0.02:
++            print(f"[branch] main={main_loss.item():.4f} branch={branch_loss.item():.4f} nodes={int(node_ok.sum())}")
++        return main_loss + self.branch_weight * branch_loss
++
++    @staticmethod
++    def _anchor_terms(s_logits, b_logits, mask, wait_ids):
++        """Drift penalties of the student (grad) against the frozen base model on the SAME student context.
++        Returns (kl, wait): kl = mean_t KL(student||base) over the full vocabulary;
++        wait = mean_t r_base * (log r_student - log r_base)^2 where r = total probability of the Wait-family tokens."""
++        kl_sum = s_logits.new_zeros((), dtype=torch.float32)
++        w_sum = s_logits.new_zeros((), dtype=torch.float32)
++        for b in range(s_logits.shape[0]):
++            m = mask[b]
++            sl = F.log_softmax(s_logits[b][m].float(), dim=-1)
++            bl = F.log_softmax(b_logits[b][m].float(), dim=-1)
++            kl_sum = kl_sum + (sl.exp() * (sl - bl)).sum()
++            lr_s = torch.logsumexp(sl[:, wait_ids], dim=-1)
++            lr_b = torch.logsumexp(bl[:, wait_ids], dim=-1)
++            w_sum = w_sum + (lr_b.exp() * (lr_s - lr_b) ** 2).sum()
++            del sl, bl
++        n = mask.sum().clamp(min=1)
++        return kl_sum / n, w_sum / n
++
++    def _anchor_loss(self, model, inputs, student_logits, labels, spl):
++        if self._wait_ids is None:
++            tk = self.processing_class
++            self._wait_ids = [i for i in range(len(tk)) if tk.decode([i]).strip().lower() == "wait"]
++        with torch.no_grad(), self.accelerator.unwrap_model(model).disable_adapter():
++            b_logits = model(
++                input_ids=inputs["student_input_ids"], attention_mask=inputs["student_attention_mask"]
++            ).logits[:, spl - 1 : -1, :]
++        kl, wt = self._anchor_terms(student_logits, b_logits, labels != -100, self._wait_ids)
++        del b_logits
++        if self.accelerator.is_main_process and random.random() < 0.02:
++            print(f"[anchor] kl={kl.item():.5f} wait={wt.item():.6f}")
++        return self.kl_anchor_weight * kl + self.wait_anchor_weight * wt
++
+     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
++        if self.branch_m > 0 and not self.use_thinking_machines_loss:
++            loss = self._compute_loss_branch(model, inputs)
++            if return_outputs:
++
++                class _O:
++                    pass
++
++                o = _O()
++                o.loss = loss
++                return (loss, o)
++            return loss
++        return self._compute_loss_orig(model, inputs, return_outputs, num_items_in_batch)
++
++    def _compute_loss_orig(self, model, inputs, return_outputs=False, num_items_in_batch=None):
+         """
+         Compute the self-distillation loss with memory-efficient log-prob extraction.
+ 
+@@ -634,6 +1060,15 @@
+         teacher_prompt_len = inputs["teacher_prompt_length"]
+         sampled_token_ids = inputs["student_input_ids"][:, student_prompt_len:]
+         shifted_labels = inputs["labels"][:, student_prompt_len:]
++        if self.tail_window_prob > 0 and shifted_labels.shape[1] > self.tail_window:
++            Lc, Wn = shifted_labels.shape[1], self.tail_window
++            st = 0
++            if self.tail_mode == "tail" and torch.rand(1).item() < self.tail_window_prob and Lc >= 2 * Wn:
++                st = int(torch.randint(Wn, Lc - Wn + 1, (1,)).item())
++            if (shifted_labels[:, st:st + Wn] != -100).any():
++                shifted_labels = shifted_labels.clone()
++                shifted_labels[:, :st] = -100
++                shifted_labels[:, st + Wn:] = -100
+ 
+         # === STUDENT FORWARD - Extract log-probs immediately ===
+         outputs_student = model(
+@@ -695,7 +1130,7 @@
+                 ).squeeze(-1)
+                 del teacher_logits, teacher_log_probs  # Free immediately!
+             else:
+-                teacher_logits_for_loss = teacher_logits
++                teacher_logits_for_loss = teacher_logits * self.teacher_sharpen if self.teacher_sharpen != 1.0 else teacher_logits
+                 del teacher_logits
+ 
+             del outputs_teacher
+@@ -741,7 +1176,10 @@
+                 temperature=self.temperature,  # Let the function handle temperature
+                 top_k=self.top_k_loss,
+                 token_clip=self.jsd_token_clip,
++                clip_mode=self.jsd_clip_mode,
+             )
++            if self.kl_anchor_weight > 0 or self.wait_anchor_weight > 0:
++                loss = loss + self._anchor_loss(model, inputs, student_logits_for_loss, shifted_labels, student_prompt_len)
+             del student_logits_for_loss, teacher_logits_for_loss
+ 
+         empty_cache()
+@@ -1173,6 +1611,19 @@
+                         llm_model.load_weights([(full_name, param.data)])
+ 
+     def _move_model_to_vllm(self):
++        """EMA-OPSD: send the EMA LoRA weights (not the student's) to vLLM; student weights restored right after."""
++        if self.ema is None or self.ema_beta <= 0:
++            return self._move_model_to_vllm_orig()
++        backup = [p.data.clone() for p in self.ema_params]
++        for p, e in zip(self.ema_params, self.ema):
++            p.data.copy_(e.to(dtype=p.dtype))
++        try:
++            self._move_model_to_vllm_orig()
++        finally:
++            for p, b in zip(self.ema_params, backup):
++                p.data.copy_(b)
++
++    def _move_model_to_vllm_orig(self):
+         """Synchronize student model weights to vLLM engine."""
+         # For DeepSpeed ZeRO-3 and FSDP, we need to gather all parameters before operations
+         deepspeed_plugin = self.accelerator.state.deepspeed_plugin
+@@ -1284,6 +1735,98 @@
+         # Clear buffer after saving
+         self._generation_outputs_buffer.clear()
+ 
++    @staticmethod
++    def _last_boxed(text):
++        i = text.rfind("\\boxed{")
++        if i < 0:
++            return None
++        j = i + len("\\boxed{")
++        depth, k = 1, j
++        while k < len(text) and depth > 0:
++            if text[k] == "{":
++                depth += 1
++            elif text[k] == "}":
++                depth -= 1
++            k += 1
++        return text[j:k - 1].strip() if depth == 0 else None
++
++    def _tpc_prepare(self, inputs):
++        """Teacher-Prefix, Student-Continuation: for a fraction of the samples, the frozen base model WITH the privileged
++        prompt writes the first `tpc_prefix_len` tokens; the student then continues from [plain prompt + prefix], and the
++        loss covers only the continuation (prompt+prefix are masked as 'prompt'). Fallback to plain OPSD if the teacher
++        finished within the prefix or the prefix contains the reference answer in a \\boxed{}."""
++        import time as _time
++        tok = self.processing_class
++        pad = tok.pad_token_id
++        dev = inputs["student_prompts"].device
++        B = inputs["student_prompts"].shape[0]
++        def rows(key, mask_key):
++            out = []
++            for i in range(B):
++                ids = inputs[key][i]
++                out.append([int(t) for t in ids.tolist() if t != pad])
++            return out
++        s_ids = rows("student_prompts", None)
++        t_ids = rows("teacher_prompts", None)
++        k = int(round(self.tpc_prob * B))
++        sel = random.sample(range(B), k) if k > 0 else []
++        t0 = _time.time()
++        n_fb_fin = n_fb_leak = n_loose = 0
++        new_s, new_t = list(s_ids), list(t_ids)
++        used = []
++        self._tpc_prefix_len_of = {}
++        if sel:
++            from vllm import SamplingParams as _SP
++            gc = self.generation_config
++            top_k = gc.top_k if gc.top_k and gc.top_k > 0 else -1
++            sp = _SP(n=1, temperature=gc.temperature, top_p=self.args.top_p, top_k=top_k, max_tokens=self.tpc_prefix_len)
++            if self.tpc_src == "student":
++                assert not self.vllm_enable_sleep_mode, "SPC needs the student engine awake"
++                self._wake_vllm_if_needed()
++                outs = self.vllm_engine.generate([{"prompt_token_ids": s_ids[i]} for i in sel], sampling_params=sp, use_tqdm=False)
++            else:
++                outs = self.vllm_teacher_engine.generate([{"prompt_token_ids": t_ids[i]} for i in sel], sampling_params=sp, use_tqdm=False)
++            for i, o in zip(sel, outs):
++                co = o.outputs[0]
++                pre_ids = list(co.token_ids)
++                pre_txt = tok.decode(pre_ids, skip_special_tokens=False)
++                tp_txt = tok.decode(t_ids[i], skip_special_tokens=False)
++                m = tp_txt.split("=== Reference Solution Begin ===")
++                ans = self._last_boxed(m[1].split("=== Reference Solution End ===")[0]) if len(m) > 1 else None
++                if ans and ans in pre_txt:
++                    n_loose += 1
++                finished = (co.finish_reason == "stop") or ("\\boxed{" in pre_txt)
++                leak = bool(ans) and (("\\boxed{" + ans + "}") in pre_txt.replace(" ", ""))
++                if finished:
++                    n_fb_fin += 1
++                    continue
++                if leak:
++                    n_fb_leak += 1
++                    continue
++                new_s[i] = s_ids[i] + pre_ids
++                self._tpc_prefix_len_of[i] = len(pre_ids)
++                new_t[i] = t_ids[i] + pre_ids
++                used.append(i)
++        def pack(rows_):
++            L = max(len(r) for r in rows_)
++            ids = torch.full((B, L), pad, dtype=torch.long)
++            am = torch.zeros((B, L), dtype=torch.long)
++            for i, r in enumerate(rows_):
++                ids[i, :len(r)] = torch.tensor(r)
++                am[i, :len(r)] = 1
++            return ids.to(dev), am.to(dev), L, torch.tensor([len(r) for r in rows_])
++        ids, am, L, lens = pack(new_s)
++        inputs["student_prompts"], inputs["student_prompt_attention_mask"] = ids, am
++        inputs["student_prompt_length"], inputs["student_prompt_lengths_per_example"] = L, lens
++        ids, am, L, lens = pack(new_t)
++        inputs["teacher_prompts"], inputs["teacher_prompt_attention_mask"] = ids, am
++        inputs["teacher_prompt_length"], inputs["teacher_prompt_lengths_per_example"] = L, lens
++        c = self._tpc_cum
++        c["n"] += B; c["tpc"] += len(used); c["fb_fin"] += n_fb_fin; c["fb_leak"] += n_fb_leak; c["loose"] += n_loose
++        c["gen_s"] += _time.time() - t0
++        print(f"[tpc] step {self.state.global_step} B {B} sel {len(sel)} used {len(used)} fb_finished {n_fb_fin} fb_leak {n_fb_leak} loose_answer_in_prefix {n_loose} teacher_gen_s {_time.time()-t0:.1f} | cum n {int(c['n'])} used {int(c['tpc'])} fb_fin {int(c['fb_fin'])} fb_leak {int(c['fb_leak'])}", flush=True)
++        self._tpc_used_mask = used
++
+     @profiling_decorator
+     def training_step(
+         self, model: nn.Module, inputs: dict[str, torch.Tensor | Any], num_items_in_batch: int | None = None
+@@ -1360,6 +1903,9 @@
+                     ] = 0
+                 inputs["teacher_prompt_attention_mask"] = teacher_attention_mask
+                 inputs["teacher_prompt_length"] = teacher_prompts_with_reasoning.shape[1]
++
++        if self.tpc_prob > 0:
++            self._tpc_prepare(inputs)
+ 
+         # === GENERATION PHASE ===
+         if self.use_vllm:
+@@ -1417,6 +1963,9 @@
+             labels[labels == self.processing_class.pad_token_id] = -100
+ 
+         inputs["labels"] = labels
++        if self.tpc_prob > 0 and getattr(self, "_tpc_used_mask", None) and random.random() < 0.3:
++            i = self._tpc_used_mask[0]
++            print(f"[tpc-check] sample {i}: prompt+prefix_len {int(inputs['student_prompt_lengths_per_example'][i])} prefix_len {self._tpc_prefix_len_of.get(i)} gen_slot {generated_ids.shape[1]-student_prompt_len} loss_tokens {int((labels[i] != -100).sum())}", flush=True)
+ 
+         # Log prompt and completion texts
+         self._textual_logs["prompt"].extend(gather_object(prompt_texts))
